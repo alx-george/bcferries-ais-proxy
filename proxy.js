@@ -32,49 +32,53 @@ const SUPABASE_TABLE        = "vessel_positions";
 const UPSERT_INTERVAL_MS    = 30000;
 const RECONNECT_DELAY_MS    = 10000;
 const KEEPALIVE_INTERVAL_MS = 25000;
+const CONNECT_TIMEOUT_MS    = 20000;   // give up on a connect attempt that never opens
+const STALE_DATA_MS         = 5 * 60000; // no AIS message for this long = reconnect
 
 // ---------------------------------------------------------------------------
-// BCF MMSI list — verified current fleet May 2026
+// BCF fleet — MMSI -> name, verified current fleet May 2026.
+// The name fills in when an AIS message arrives without a ShipName.
 // ---------------------------------------------------------------------------
-const BCF_MMSIS = [
-  "316001247",  // Queen of Capilano
-  "316001249",  // Queen of Coquitlam
-  "316001248",  // Queen of Cowichan
-  "316001252",  // Queen of Cumberland
-  "316001255",  // Queen of New Westminster
-  "316001257",  // Queen of Oak Bay
-  "316001262",  // Queen of Surrey
-  "316001265",  // Quinitsa
-  "316001266",  // Quinsam
-  "316030626",  // Salish Eagle
-  "316047943",  // Salish Heron
-  "316030627",  // Salish Orca
-  "316030628",  // Salish Raven
-  "316001267",  // Skeena Queen
-  "316001268",  // Spirit of British Columbia
-  "316001269",  // Spirit of Vancouver Island
-  "316001271",  // Tachek
-  "316030644",  // Baynes Sound Connector
-  "316011409",  // Coastal Celebration
-  "316011408",  // Coastal Inspiration
-  "316011407",  // Coastal Renaissance
-  "316039863",  // Island Aurora
-  "316039864",  // Island Discovery
-  "316047946",  // Island Gwawis
-  "316047555",  // Island Kwigwis
-  "316046934",  // Island K'ulut'a
-  "316046819",  // Island Nagalis
-  "316001236",  // Kahloke
-  "316001235",  // Klitsa
-  "316001237",  // Kwuna
-  "316012774",  // Malaspina Sky
-  "316194000",  // Northern Adventure
-  "316014054",  // Northern Expedition
-  "316036676",  // Northern Sea Wolf
-  "316009547",  // Pune'luxutth
-  "316001244",  // Quadra Queen II
-  "316001245",  // Queen of Alberni
-];
+const BCF_FLEET = {
+  "316001247": "QUEEN OF CAPILANO",
+  "316001249": "QUEEN OF COQUITLAM",
+  "316001248": "QUEEN OF COWICHAN",
+  "316001252": "QUEEN OF CUMBERLAND",
+  "316001255": "QUEEN OF NEW WESTMINSTER",
+  "316001257": "QUEEN OF OAK BAY",
+  "316001262": "QUEEN OF SURREY",
+  "316001265": "QUINITSA",
+  "316001266": "QUINSAM",
+  "316030626": "SALISH EAGLE",
+  "316047943": "SALISH HERON",
+  "316030627": "SALISH ORCA",
+  "316030628": "SALISH RAVEN",
+  "316001267": "SKEENA QUEEN",
+  "316001268": "SPIRIT OF BRITISH COLUMBIA",
+  "316001269": "SPIRIT OF VANCOUVER ISLAND",
+  "316001271": "TACHEK",
+  "316030644": "BAYNES SOUND CONNECTOR",
+  "316011409": "COASTAL CELEBRATION",
+  "316011408": "COASTAL INSPIRATION",
+  "316011407": "COASTAL RENAISSANCE",
+  "316039863": "ISLAND AURORA",
+  "316039864": "ISLAND DISCOVERY",
+  "316047946": "ISLAND GWAWIS",
+  "316047555": "ISLAND KWIGWIS",
+  "316046934": "ISLAND K'ULUT'A",
+  "316046819": "ISLAND NAGALIS",
+  "316001236": "KAHLOKE",
+  "316001235": "KLITSA",
+  "316001237": "KWUNA",
+  "316012774": "MALASPINA SKY",
+  "316194000": "NORTHERN ADVENTURE",
+  "316014054": "NORTHERN EXPEDITION",
+  "316036676": "NORTHERN SEA WOLF",
+  "316009547": "PUNE'LUXUTTH",
+  "316001244": "QUADRA QUEEN II",
+  "316001245": "QUEEN OF ALBERNI",
+};
+const BCF_MMSIS = Object.keys(BCF_FLEET);
 
 const NAV_STATUS = {
   0:"Under way using engine", 1:"At anchor", 2:"Not under command",
@@ -87,6 +91,9 @@ const NAV_STATUS = {
 // In-memory vessel cache  { mmsi -> vessel object }
 // ---------------------------------------------------------------------------
 const vesselCache = {};
+// MMSIs with a new AIS position since the last Supabase upsert
+const dirtyMmsis = new Set();
+let lastAisMessageAt = 0;
 
 // ---------------------------------------------------------------------------
 // Supabase helpers — raw HTTPS, no SDK needed
@@ -131,16 +138,29 @@ async function seedFromSupabase() {
   console.log("Seeding vessel cache from Supabase...");
   const rows = await supabaseRequest("GET", `${SUPABASE_TABLE}?select=*&limit=100`);
   if (Array.isArray(rows) && rows.length > 0) {
-    rows.forEach(row => { vesselCache[row.mmsi] = row; });
-    console.log(`Seeded ${rows.length} vessels from Supabase`);
+    // Keep each row's own updated_at as its position time, so a reloaded
+    // position is never re-stamped as fresh
+    rows.forEach(row => {
+      vesselCache[row.mmsi] = {
+        ...row,
+        name: row.name || BCF_FLEET[String(row.mmsi)] || null,
+        timestamp: row.updated_at || null,
+      };
+    });
+    const newest = rows.map(r => r.updated_at).filter(Boolean).sort().pop();
+    console.log(`Seeded ${rows.length} vessels from Supabase (newest position ${newest || "unknown"})`);
   } else {
     console.log("Supabase empty — starting with empty cache");
   }
 }
 
+// Writes only vessels with a new AIS position since the last upsert.
+// updated_at is the time that position was received, never the upsert time.
 async function upsertToSupabase() {
-  const vessels = Object.values(vesselCache);
-  if (!vessels.length || !SUPABASE_URL || !SUPABASE_KEY) return;
+  if (!dirtyMmsis.size || !SUPABASE_URL || !SUPABASE_KEY) return;
+  const vessels = [...dirtyMmsis].map(m => vesselCache[m]).filter(v => v && v.timestamp);
+  dirtyMmsis.clear();
+  if (!vessels.length) return;
   const rows = vessels.map(v => ({
     mmsi:       v.mmsi,
     name:       v.name,
@@ -150,9 +170,15 @@ async function upsertToSupabase() {
     cog:        v.cog,
     heading:    v.heading,
     nav_status: v.nav_status,
-    updated_at: v.timestamp || new Date().toISOString(),
+    updated_at: v.timestamp,
   }));
-  await supabaseRequest("POST", `${SUPABASE_TABLE}?on_conflict=mmsi`, rows);
+  const result = await supabaseRequest("POST", `${SUPABASE_TABLE}?on_conflict=mmsi`, rows);
+  if (result && !Array.isArray(result) && (result.code || result.message)) {
+    // Failed write: retry these vessels next time
+    vessels.forEach(v => dirtyMmsis.add(String(v.mmsi)));
+    console.error(`Supabase upsert failed: ${result.message || result.code}`);
+    return;
+  }
   console.log(`[${new Date().toISOString()}] Upserted ${rows.length} vessels to Supabase`);
 }
 
@@ -170,6 +196,8 @@ const server = http.createServer((req, res) => {
     clients:       wss ? wss.clients.size : 0,
     ais_connected: aisSocket ? aisSocket.readyState === WebSocket.OPEN : false,
     uptime_s:      Math.floor(process.uptime()),
+    last_ais_message_at: lastAisMessageAt ? new Date(lastAisMessageAt).toISOString() : null,
+    newest_position_at:  newestPositionAt(),
     updated_at:    new Date().toISOString(),
   }, null, 2));
 });
@@ -189,7 +217,7 @@ wss.on("connection", (browserSocket, req) => {
     type:       "snapshot",
     vessels:    cached,
     count:      cached.length,
-    updated_at: new Date().toISOString(),
+    updated_at: newestPositionAt() || new Date().toISOString(),
   }));
 
   // Send AIS connection status
@@ -213,6 +241,15 @@ let aisSocket      = null;
 let aisConnecting  = false;
 let reconnectTimer = null;
 let keepaliveTimer = null;
+let connectTimer   = null;
+
+function newestPositionAt() {
+  let newest = null;
+  for (const v of Object.values(vesselCache)) {
+    if (v.timestamp && (!newest || v.timestamp > newest)) newest = v.timestamp;
+  }
+  return newest;
+}
 
 function connectToAisstream() {
   if (aisConnecting || (aisSocket && aisSocket.readyState === WebSocket.OPEN)) return;
@@ -222,33 +259,55 @@ function connectToAisstream() {
   aisConnecting = true;
   console.log(`[${new Date().toISOString()}] Connecting to aisstream.io...`);
 
-  aisSocket = new WebSocket(AIS_WS_URL);
+  const socket = new WebSocket(AIS_WS_URL);
+  aisSocket = socket;
 
-  aisSocket.on("open", () => {
+  // A connect attempt that neither opens nor closes would otherwise leave
+  // aisConnecting stuck at true and block every later reconnect
+  clearTimeout(connectTimer);
+  connectTimer = setTimeout(() => {
+    if (socket.readyState !== WebSocket.OPEN) {
+      console.error(`[${new Date().toISOString()}] aisstream connect timed out after ${CONNECT_TIMEOUT_MS / 1000}s`);
+      socket.terminate();   // fires "close", which schedules the reconnect
+    }
+  }, CONNECT_TIMEOUT_MS);
+
+  socket.on("open", () => {
+    clearTimeout(connectTimer);
     aisConnecting = false;
+    lastAisMessageAt = Date.now();   // start the stale-data clock from the connect
     console.log(`[${new Date().toISOString()}] Connected. Subscribing to ${BCF_MMSIS.length} BCF vessels...`);
 
-    aisSocket.send(JSON.stringify({
+    socket.send(JSON.stringify({
       APIkey:             AIS_API_KEY,
       BoundingBoxes:      [[[47.5, -133.0], [55.5, -122.0]]],
       FiltersShipMMSI:    BCF_MMSIS,
       FilterMessageTypes: ["PositionReport", "StandardClassBPositionReport"],
     }));
 
-    // Keep-alive ping every 25s
+    // Keep-alive ping every 25s; also reconnect if the stream has gone quiet
+    // (an open socket that no longer delivers messages)
     clearInterval(keepaliveTimer);
     keepaliveTimer = setInterval(() => {
-      if (aisSocket && aisSocket.readyState === WebSocket.OPEN) aisSocket.ping();
+      if (socket.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastAisMessageAt > STALE_DATA_MS) {
+        console.error(`[${new Date().toISOString()}] No AIS messages for ${STALE_DATA_MS / 60000} min, reconnecting`);
+        socket.terminate();
+        return;
+      }
+      socket.ping();
     }, KEEPALIVE_INTERVAL_MS);
 
     broadcast({ type: "status", status: "connected" });
   });
 
-  aisSocket.on("message", (raw) => {
+  socket.on("message", (raw) => {
     try {
       const msg     = JSON.parse(raw);
+      if (msg.error) { console.error(`aisstream error message: ${msg.error}`); return; }
       const msgType = msg.MessageType;
       if (!msgType) return;
+      lastAisMessageAt = Date.now();
 
       const meta = msg.MetaData  || {};
       const body = (msg.Message  || {})[msgType] || {};
@@ -269,9 +328,13 @@ function connectToAisstream() {
       if (cog     != null && cog     > 360) cog     = null;
       if (heading != null && heading > 360) heading = null;
 
+      // An empty ShipName must not wipe out a name we already know
       const vessel = {
         mmsi,
-        name:       (meta.ShipName || "").trim().replace(/\s+/g, " ") || null,
+        name:       (meta.ShipName || "").trim().replace(/\s+/g, " ")
+                      || (vesselCache[mmsi] && vesselCache[mmsi].name)
+                      || BCF_FLEET[String(mmsi)]
+                      || null,
         lat:        +lat.toFixed(6),
         lon:        +lon.toFixed(6),
         sog:        sog     != null ? +sog.toFixed(1)     : null,
@@ -282,6 +345,7 @@ function connectToAisstream() {
       };
 
       vesselCache[mmsi] = vessel;
+      dirtyMmsis.add(String(mmsi));
       broadcast({ type: "position", vessel });
 
       console.log(`  ${String(vessel.name || mmsi).padEnd(34)} @ ${vessel.lat},${vessel.lon}  SOG ${vessel.sog ?? "--"}`);
@@ -289,19 +353,21 @@ function connectToAisstream() {
     } catch (e) { /* ignore malformed */ }
   });
 
-  aisSocket.on("pong", () => { /* alive */ });
+  socket.on("pong", () => { /* alive */ });
 
-  aisSocket.on("close", (code) => {
-    aisConnecting = false;
+  socket.on("close", (code) => {
+    clearTimeout(connectTimer);
     clearInterval(keepaliveTimer);
+    if (aisSocket !== socket) return;   // an older socket closing late
+    aisConnecting = false;
     console.log(`[${new Date().toISOString()}] aisstream disconnected (${code}). Reconnecting in ${RECONNECT_DELAY_MS / 1000}s...`);
     broadcast({ type: "status", status: "reconnecting" });
+    clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connectToAisstream, RECONNECT_DELAY_MS);
   });
 
-  aisSocket.on("error", (err) => {
-    aisConnecting = false;
-    clearInterval(keepaliveTimer);
+  // ws always emits "close" after "error", so the reconnect happens there
+  socket.on("error", (err) => {
     console.error(`[${new Date().toISOString()}] aisstream error: ${err.message}`);
   });
 }
