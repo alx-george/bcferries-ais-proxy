@@ -198,6 +198,8 @@ const server = http.createServer((req, res) => {
     uptime_s:      Math.floor(process.uptime()),
     last_ais_message_at: lastAisMessageAt ? new Date(lastAisMessageAt).toISOString() : null,
     newest_position_at:  newestPositionAt(),
+    next_connect_at:     nextConnectAt > Date.now() ? new Date(nextConnectAt).toISOString() : null,
+    failed_attempts:     failedAttempts,
     updated_at:    new Date().toISOString(),
   }, null, 2));
 });
@@ -243,6 +245,29 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let connectTimer   = null;
 
+// Backoff: each failed attempt (no AIS message received) doubles the wait,
+// up to 15 min. A 429 from aisstream means too many attempts, so it starts
+// at 2 min. One received message resets it.
+const BACKOFF_MAX_MS     = 15 * 60000;
+const BACKOFF_429_MIN_MS = 2 * 60000;
+let failedAttempts  = 0;
+let rateLimitHits   = 0;       // consecutive 429s
+let rateLimited     = false;
+let gotMessage      = false;   // this connection delivered at least one message
+let nextConnectAt   = 0;       // no attempt before this time (visitors included)
+
+function nextReconnectDelay() {
+  if (gotMessage) { failedAttempts = 0; rateLimitHits = 0; return RECONNECT_DELAY_MS; }
+  failedAttempts++;
+  let delay = RECONNECT_DELAY_MS * 2 ** (failedAttempts - 1);
+  if (rateLimited) {
+    rateLimitHits++;
+    delay = Math.max(delay, BACKOFF_429_MIN_MS * 2 ** (rateLimitHits - 1));   // 2, 4, 8, 15 min
+  }
+  delay = Math.min(delay, BACKOFF_MAX_MS);
+  return Math.round(delay * (0.9 + Math.random() * 0.2));   // ±10% jitter
+}
+
 function newestPositionAt() {
   let newest = null;
   for (const v of Object.values(vesselCache)) {
@@ -254,9 +279,13 @@ function newestPositionAt() {
 function connectToAisstream() {
   if (aisConnecting || (aisSocket && aisSocket.readyState === WebSocket.OPEN)) return;
   if (!AIS_API_KEY) { console.error("AIS_API_KEY not set"); return; }
+  // In backoff: the scheduled reconnect will run; a visitor must not jump the queue
+  if (Date.now() < nextConnectAt) return;
 
   clearTimeout(reconnectTimer);
   aisConnecting = true;
+  rateLimited = false;
+  gotMessage  = false;
   console.log(`[${new Date().toISOString()}] Connecting to aisstream.io...`);
 
   const socket = new WebSocket(AIS_WS_URL);
@@ -308,6 +337,7 @@ function connectToAisstream() {
       const msgType = msg.MessageType;
       if (!msgType) return;
       lastAisMessageAt = Date.now();
+      gotMessage = true;
 
       const meta = msg.MetaData  || {};
       const body = (msg.Message  || {})[msgType] || {};
@@ -360,14 +390,18 @@ function connectToAisstream() {
     clearInterval(keepaliveTimer);
     if (aisSocket !== socket) return;   // an older socket closing late
     aisConnecting = false;
-    console.log(`[${new Date().toISOString()}] aisstream disconnected (${code}). Reconnecting in ${RECONNECT_DELAY_MS / 1000}s...`);
+    const delay = nextReconnectDelay();
+    nextConnectAt = Date.now() + delay;
+    console.log(`[${new Date().toISOString()}] aisstream disconnected (${code})${rateLimited ? " [rate limited, 429]" : ""}. ` +
+                `Reconnecting in ${Math.round(delay / 1000)}s (failed attempts: ${failedAttempts})...`);
     broadcast({ type: "status", status: "reconnecting" });
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectToAisstream, RECONNECT_DELAY_MS);
+    reconnectTimer = setTimeout(connectToAisstream, delay);
   });
 
   // ws always emits "close" after "error", so the reconnect happens there
   socket.on("error", (err) => {
+    if (/\b429\b/.test(err.message)) rateLimited = true;
     console.error(`[${new Date().toISOString()}] aisstream error: ${err.message}`);
   });
 }
