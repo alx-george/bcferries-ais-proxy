@@ -32,7 +32,7 @@ const SUPABASE_TABLE        = "vessel_positions";
 const UPSERT_INTERVAL_MS    = 30000;
 const RECONNECT_DELAY_MS    = 10000;
 const KEEPALIVE_INTERVAL_MS = 25000;
-const CONNECT_TIMEOUT_MS    = 20000;   // give up on a connect attempt that never opens
+const CONNECT_TIMEOUT_MS    = 60000;   // give up on a connect attempt that never opens (aisstream handshakes can take 15 s+)
 const STALE_DATA_MS         = 5 * 60000; // no AIS message for this long = reconnect
 
 // ---------------------------------------------------------------------------
